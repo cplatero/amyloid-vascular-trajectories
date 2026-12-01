@@ -1,0 +1,165 @@
+function exp7_survival(mode)
+%EXP7_SURVIVAL  Kaplan-Meier conversion by amyloid and vascular status.
+%
+%   exp7_survival('real')
+%
+%   Event: first visit with MCI or dementia (CU) or with dementia (MCI);
+%   participants without conversion are censored at their last visit.
+%   Samples of the cross-sectional analysis (synthetic baseline, at least
+%   two visits; NACC, UDS-3 and age >= 60).
+%     A- vs A+ and V- vs V+                  Fig. 3, Table S17
+%     V- vs V+ within A- and within A+       Table S18 (and figure)
+%   For each comparison: N, Kaplan-Meier conversion at C.MAX_FOLLOW_UP
+%   years with a 95 % bootstrap CI (C.N_BOOT_KM resamples of
+%   participants, seed C.SEED) and the log-rank test. The shaded bands of
+%   the figures are pointwise Greenwood intervals (ecdf).
+%
+%   Paper items (check against the final PDF)
+%     Fig. 3     fig3_KM_CU2MCI.png (A), fig3_KM_MCI2Dem.png (B)
+%     Table S17  tableS17_KM.tex / survival_KM.csv
+%     Table S18  tableS18_KM_AxV.tex / survival_KM_AxV.csv
+%   Outputs: results/<mode>/exp7_survival/
+%
+%   Authorship: Carlos Platero (UPM), with the collaboration of Claude
+%   (Anthropic).
+
+if nargin < 1, mode = 'real'; end
+C = config(mode);
+out = fullfile(C.resultsDir, 'exp7_survival');
+if ~exist(out, 'dir'), mkdir(out); end
+diary(fullfile(out, 'log.txt'));  cleanup = onCleanup(@() diary('off'));
+rng(C.SEED, 'twister');
+tmax = C.MAX_FOLLOW_UP;
+TRN = {'CU2MCI', 'MCI2Dem'};  TRT = {'CU to MCI', 'MCI to Dementia'};
+
+main = {};  axv = {};
+for g = 1:2
+    % Fig. 3 / Table S17: rows ADNI, NACC; columns A, V
+    f1 = figure('Color', 'w', 'Units', 'normalized', 'Position', [0.1 0.1 0.8 0.7], ...
+        'Name', ['Survival: ' TRT{g}]);
+    % Table S18: rows ADNI, NACC; columns within A-, within A+
+    f2 = figure('Color', 'w', 'Units', 'normalized', 'Position', [0.05 0.1 0.9 0.7], ...
+        'Name', ['A x V survival: ' TRT{g}]);
+    for c = 1:2
+        co = C.cohorts{c};
+        T = load_survival_table(C.dataDir, co, g);
+        validA = T.A == 0 | T.A == 1;
+        validV = ~isnan(T.WMH);
+        isV = T.WMH > C.WMH_THRESHOLD;
+
+        figure(f1);
+        subplot(2, 2, 2 * (c - 1) + 1);
+        main(end+1, :) = km_panel(T(validA, :), T.A(validA) == 1, tmax, C.N_BOOT_KM, ...
+            sprintf('%s %s: A+ vs A-', co, TRT{g}), {'A-', 'A+'}, {co, TRN{g}, 'A'}); %#ok<AGROW>
+        subplot(2, 2, 2 * (c - 1) + 2);
+        main(end+1, :) = km_panel(T(validV, :), isV(validV), tmax, C.N_BOOT_KM, ...
+            sprintf('%s %s: V+ vs V-', co, TRT{g}), {'V-', 'V+'}, {co, TRN{g}, 'V'}); %#ok<AGROW>
+
+        figure(f2);
+        both = validA & validV;
+        for s = 0:1
+            subplot(2, 2, 2 * (c - 1) + 1 + s);
+            m = both & T.A == s;
+            axv(end+1, :) = km_panel(T(m, :), isV(m), tmax, C.N_BOOT_KM, ...
+                sprintf('%s %s (A%s): V- vs V+', co, TRT{g}, ternary(s == 1, '+', '-')), {'V-', 'V+'}, ...
+                {co, TRN{g}, ternary(s == 1, 'A+', 'A-')}); %#ok<AGROW>
+        end
+    end
+    save_fig(f1, fullfile(out, sprintf('fig3_KM_%s', TRN{g})));
+    save_fig(f2, fullfile(out, sprintf('figS_KM_AxV_%s', TRN{g})));
+end
+
+vn = {'cohort', 'transition', 'comparison', 'N', 'n_neg', 'n_pos', 'conv_neg', 'conv_neg_lo', ...
+      'conv_neg_hi', 'conv_pos', 'conv_pos_lo', 'conv_pos_hi', 'chi2', 'p_logrank'};
+Tm = cell2table(main, 'VariableNames', vn);  writetable(Tm, fullfile(out, 'survival_KM.csv'));
+Ta = cell2table(axv,  'VariableNames', vn);  writetable(Ta, fullfile(out, 'survival_KM_AxV.csv'));
+write_S17(Tm, fullfile(out, 'tableS17_KM.tex'), tmax);
+write_S18(Ta, fullfile(out, 'tableS18_KM_AxV.tex'), tmax);
+if C.CHECK_N
+    fprintf('\n[exp7] N of Table S17 (prepared): %s\n', mat2str(Tm.N'));
+    fprintf('       paper, same order (ADNI A, ADNI V, NACC A, NACC V; CU then MCI): [607 580 1217 836 647 583 1152 442]\n');
+end
+end
+
+
+%% ========================================================================
+function row = km_panel(T, pos, tmax, nBoot, ttl, lab, key)
+neg = ~pos;
+[cn, cin] = km_conversion(T.Time(neg), T.Event(neg), tmax, nBoot);
+[cp, cip] = km_conversion(T.Time(pos), T.Event(pos), tmax, nBoot);
+leg = ["95% CI " + string(lab{1}), string(lab{1}), "95% CI " + string(lab{2}), string(lab{2})];
+if sum(neg) > 0 && sum(pos) > 0
+    [p, chi2] = logrank_KM_comparison(T.Time(neg), T.Event(neg), T.Time(pos), T.Event(pos), tmax, leg);
+else
+    p = NaN;  chi2 = NaN;
+end
+title(ttl);  grid on;
+fprintf('%-40s N = %4d (%s %d, %s %d)  conv %d y: %.1f%% [%.1f, %.1f] vs %.1f%% [%.1f, %.1f]  log-rank p = %.3g\n', ...
+    ttl, height(T), lab{1}, sum(neg), lab{2}, sum(pos), tmax, 100 * cn, 100 * cin(1), 100 * cin(2), ...
+    100 * cp, 100 * cip(1), 100 * cip(2), p);
+row = [key, {height(T), sum(neg), sum(pos), 100 * cn, 100 * cin(1), 100 * cin(2), ...
+    100 * cp, 100 * cip(1), 100 * cip(2), chi2, p}];
+end
+
+
+function write_S17(T, f, tmax)
+fid = fopen(f, 'w');
+fprintf(fid, '%% Auto-generated by exp7_survival.m (Table S17); 95%% bootstrap CI in brackets\n');
+TR = {'CU2MCI', 'MCI2Dem'};  TT = {'CU $\to$ MCI', 'MCI $\to$ Dementia'};
+fprintf(fid, '%% Columns: Analysis & N & Negative & Positive & p (log-rank); conversion at %g years\n', tmax);
+for t = 1:2
+    fprintf(fid, '\\multicolumn{5}{l}{\\textit{%s}} \\\\\n', TT{t});
+    for cmp = {'A', 'V'}
+        for co = {'ADNI', 'NACC'}
+            r = find(strcmp(T.transition, TR{t}) & strcmp(T.comparison, cmp{1}) & strcmp(T.cohort, co{1}), 1);
+            if isempty(r), continue; end
+            fprintf(fid, '%s ($%s+$/$%s-$) & %d & %.1f\\%% [%.1f, %.1f] & %.1f\\%% [%.1f, %.1f] & %s \\\\\n', ...
+                co{1}, cmp{1}, cmp{1}, T.N(r), T.conv_neg(r), T.conv_neg_lo(r), T.conv_neg_hi(r), ...
+                T.conv_pos(r), T.conv_pos_lo(r), T.conv_pos_hi(r), pfmt(T.p_logrank(r)));
+        end
+    end
+    if t == 1, fprintf(fid, '\\midrule\n'); end
+end
+fclose(fid);
+end
+
+
+function write_S18(T, f, tmax)
+fid = fopen(f, 'w');
+fprintf(fid, '%% Auto-generated by exp7_survival.m (Table S18); conversion at %g years, V-/V+\n', tmax);
+TR = {'CU2MCI', 'MCI2Dem'};  TT = {'CU $\to$ MCI', 'MCI $\to$ Dementia'};
+for t = 1:2
+    fprintf(fid, '\\multicolumn{7}{l}{\\textit{%s}} \\\\\n', TT{t});
+    for st = {'A-', 'A+'}
+        for co = {'ADNI', 'NACC'}
+            r = find(strcmp(T.transition, TR{t}) & strcmp(T.comparison, st{1}) & strcmp(T.cohort, co{1}), 1);
+            if isempty(r), continue; end
+            p = pfmt(T.p_logrank(r));
+            if T.p_logrank(r) < 0.05, p = ['\textbf{' p '}']; end
+            fprintf(fid, '%s & $%s$ & %d & %d & %d & %.1f\\,/\\,%.1f & %s \\\\\n', co{1}, ...
+                strrep(strrep(st{1}, '+', '+'), '-', '-'), T.N(r), T.n_neg(r), T.n_pos(r), ...
+                T.conv_neg(r), T.conv_pos(r), p);
+        end
+    end
+    if t == 1, fprintf(fid, '\\midrule\n'); end
+end
+fclose(fid);
+end
+
+
+function save_fig(fh, base)
+if exist('exportgraphics', 'file') == 2
+    exportgraphics(fh, [base '.png'], 'Resolution', 300);
+else
+    print(fh, [base '.png'], '-dpng', '-r300');
+end
+savefig(fh, [base '.fig']);
+end
+
+function s = pfmt(p)
+if isnan(p), s = '--'; elseif p < 0.001, s = '$<$0.001'; else, s = sprintf('%.3f', p); end
+end
+
+function out = ternary(c, a, b)
+if c, out = a; else, out = b; end
+end
